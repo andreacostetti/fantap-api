@@ -28,12 +28,14 @@ let dirtyMatches = new Set();      // Contiene gli ID delle partite da aggiornar
 let cachedLiveJsons = new Map();   // matchId -> stringa JSON pronta
 let teamLiveMatchMap = new Map();  // teamSlug -> matchId attualmente LIVE
 let resultsTimers = new Map();     // matchId -> TimeoutID per nascondere i risultati dopo 15s
+let matchRankings = new Map();
 
 function rebuildLiveJsonForMatch(matchId) {
   const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
 
   if (!match || match.status !== 'LIVE') {
     cachedLiveJsons.delete(matchId);
+    matchRankings.delete(matchId);
     if (match?.team && teamLiveMatchMap.get(slugify(match.team)) === matchId) {
       teamLiveMatchMap.delete(slugify(match.team));
     }
@@ -90,6 +92,33 @@ function rebuildLiveJsonForMatch(matchId) {
       `).all(activeEvent.id);
     }
   }
+
+  const allPlayers = db.prepare(`
+    SELECT pm.user_id, u.nickname, pm.points
+    FROM players_matches pm
+    JOIN users u ON pm.user_id = u.id
+    WHERE pm.match_id = ?
+    ORDER BY pm.points DESC, pm.id ASC
+  `).all(match.id);
+
+  const rankMap = new Map();
+  let currentRank = 1;
+
+  for (let i = 0; i < allPlayers.length; i++) {
+    // Gestisce correttamente i pari merito (stessi punti = stessa posizione)
+    if (i > 0 && allPlayers[i].points < allPlayers[i - 1].points) {
+      currentRank = i + 1;
+    }
+    rankMap.set(allPlayers[i].user_id, {
+      id: allPlayers[i].user_id,
+      nickname: allPlayers[i].nickname,
+      total_points: allPlayers[i].points,
+      rank: currentRank,
+      total_players: allPlayers.length
+    });
+  }
+
+  matchRankings.set(matchId, rankMap);
 
   const matchLeaderboard = db.prepare(`
     SELECT u.nickname, pm.points 
@@ -302,20 +331,45 @@ app.get('/me/:playerId', (req, res) => {
   const { playerId } = req.params;
   const { matchId } = req.query;
 
-  const player = matchId
-    ? db.prepare(`
-        SELECT u.id, u.nickname, COALESCE(pm.points, 0) AS total_points
-        FROM users u
-        LEFT JOIN players_matches pm ON pm.user_id = u.id AND pm.match_id = ?
-        WHERE u.id = ?
-      `).get(matchId, playerId)
-    : db.prepare(`
-        SELECT u.id, u.nickname, COALESCE(SUM(pm.points), 0) AS total_points
-        FROM users u
-        LEFT JOIN players_matches pm ON pm.user_id = u.id
-        WHERE u.id = ?
-        GROUP BY u.id
-      `).get(playerId);
+  // 1. Percorso veloce in RAM (0 query al DB durante la diretta)
+  if (matchId && matchRankings.has(matchId)) {
+    const cachedPlayer = matchRankings.get(matchId).get(playerId);
+    if (cachedPlayer) {
+      return res.json(cachedPlayer);
+    }
+  }
+
+  // 2. Fallback SQLite (per partite già ENDED o richieste senza matchId)
+  if (matchId) {
+    const player = db.prepare(`
+      SELECT 
+        u.id, 
+        u.nickname, 
+        COALESCE(pm.points, 0) AS total_points,
+        (
+          SELECT COUNT(*) + 1 
+          FROM players_matches pm2 
+          WHERE pm2.match_id = ? AND pm2.points > COALESCE(pm.points, 0)
+        ) AS rank,
+        (
+          SELECT COUNT(*) FROM players_matches WHERE match_id = ?
+        ) AS total_players
+      FROM users u
+      LEFT JOIN players_matches pm ON pm.user_id = u.id AND pm.match_id = ?
+      WHERE u.id = ?
+    `).get(matchId, matchId, matchId, playerId);
+
+    if (!player) return res.status(404).json({ error: 'Utente non trovato' });
+    return res.json(player);
+  }
+
+  const player = db.prepare(`
+    SELECT u.id, u.nickname, COALESCE(SUM(pm.points), 0) AS total_points
+    FROM users u
+    LEFT JOIN players_matches pm ON pm.user_id = u.id
+    WHERE u.id = ?
+    GROUP BY u.id
+  `).get(playerId);
 
   if (!player) return res.status(404).json({ error: 'Utente non trovato' });
   res.json(player);
