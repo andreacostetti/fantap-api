@@ -199,6 +199,63 @@ function slugify(text) {
     .replace(/^-+|-+$/g, '');
 }
 
+let finalMatchJsons = new Map(); // matchId -> stringa JSON finale
+
+function buildFinalMatchJson(matchId) {
+  const rows = db.prepare(`
+    SELECT user_id, points
+    FROM players_matches
+    WHERE match_id = ?
+    ORDER BY points DESC, id ASC
+  `).all(matchId);
+
+  const rankings = {};
+  let currentRank = 1;
+
+  for (let i = 0; i < rows.length; i++) {
+    if (i > 0 && rows[i].points < rows[i - 1].points) {
+      currentRank = i + 1;
+    }
+    // Formato compatto: [punti, posizione]
+    rankings[rows[i].user_id] = [rows[i].points, currentRank];
+  }
+
+  const rows_podium = db.prepare(`
+    SELECT pm.user_id, u.nickname, pm.points
+    FROM players_matches pm
+    JOIN users u ON pm.user_id = u.id
+    WHERE pm.match_id = ?
+    ORDER BY pm.points DESC, pm.id ASC
+  `).all(matchId);
+
+  const podium = rows_podium.slice(0, 3).map((r, idx) => ({
+    rank: idx + 1,
+    nickname: r.nickname,
+    points: r.points
+  }));
+
+  finalMatchJsons.set(matchId, JSON.stringify({
+    totalPlayers: rows.length,
+    podium,
+    rankings
+  }));
+}
+
+app.get('/live/:matchId/final.json', (req, res) => {
+  // Se non è ancora in RAM (es. dopo un riavvio server), la genera al volo
+  if (!finalMatchJsons.has(req.params.matchId)) {
+    const m = db.prepare("SELECT status FROM matches WHERE id = ?").get(req.params.matchId);
+    if (!m || m.status !== 'ENDED') {
+      return res.status(404).json({ error: 'Classifica finale non ancora disponibile' });
+    }
+    buildFinalMatchJson(req.params.matchId);
+  }
+
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(finalMatchJsons.get(req.params.matchId));
+});
+
 // 2. Registrazione / Join partita
 const joinTransaction = db.transaction((matchId, { userId, cleanNick, cleanEmail }) => {
   const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
@@ -459,6 +516,10 @@ app.patch('/admin/matches/:id/status', requireAdmin, (req, res) => {
     for (const m of prevLive) {
       rebuildLiveJsonForMatch(m.id);
     }
+  }
+
+  if (status === 'ENDED') {
+    buildFinalMatchJson(targetMatch.id);
   }
 
   db.prepare('UPDATE matches SET status = ? WHERE id = ?').run(status, targetMatch.id);
