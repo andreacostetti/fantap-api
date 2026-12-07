@@ -146,6 +146,23 @@ function rebuildLiveJsonForMatch(matchId) {
 // All'avvio del server: ricostruisce tutte le partite attualmente LIVE
 db.prepare("SELECT id FROM matches WHERE status = 'LIVE'").all()
   .forEach(m => rebuildLiveJsonForMatch(m.id));
+db.prepare("SELECT * FROM events WHERE status = 'OPEN'").all().forEach(evt => {
+  const options = JSON.parse(evt.options_json);
+  activeEventsMeta.set(evt.id, {
+    id: evt.id,
+    match_id: evt.match_id,
+    status: 'OPEN',
+    opened_at: evt.opened_at,
+    duration_sec: evt.duration_sec || 0,
+    optionsCount: options.length
+  });
+  const existingVoters = db.prepare('SELECT player_id FROM votes WHERE event_id = ?').all(evt.id);
+  eventVoters.set(evt.id, new Set(existingVoters.map(r => r.player_id)));
+});
+
+// Salva eventuali voti rimasti in RAM se il processo viene terminato (es. pm2 restart)
+process.on('SIGINT', () => { flushPendingVotes(); process.exit(0); });
+process.on('SIGTERM', () => { flushPendingVotes(); process.exit(0); });
 
 // Ogni 1,5 secondi aggiorna SOLO le partite che hanno ricevuto voti/iscrizioni
 setInterval(() => {
@@ -164,7 +181,7 @@ setInterval(() => {
 app.get('/live/:matchId.json', (req, res) => {
   const json = cachedLiveJsons.get(req.params.matchId);
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=1');
 
   if (!json) {
     return res.send(JSON.stringify({ updatedAt: Date.now(), match: null, activeEvent: null }));
@@ -181,7 +198,7 @@ app.get('/live/team/:teamFile', (req, res) => {
   const json = activeMatchId ? cachedLiveJsons.get(activeMatchId) : null;
 
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=1');
 
   if (!json) {
     return res.send(JSON.stringify({ updatedAt: Date.now(), match: null, activeEvent: null }));
@@ -330,6 +347,45 @@ app.post('/join', (req, res) => {
   res.json({ ok: true, player: result.player });
 });
 
+// ==========================================
+// BUFFER VOTI E STATO EVENTI IN RAM
+// ==========================================
+
+// Prepared statements compilati UNA SOLA VOLTA all'avvio (molto più veloce)
+const stmtInsertPlayerMatch = db.prepare(`
+  INSERT OR IGNORE INTO players_matches (match_id, user_id, points) VALUES (?, ?, 0)
+`);
+const stmtInsertVote = db.prepare(`
+  INSERT OR IGNORE INTO votes (event_id, match_id, player_id, choice, answered_at)
+  VALUES (?, ?, ?, ?, ?)
+`);
+
+let activeEventsMeta = new Map(); // eventId -> { id, match_id, status, opened_at, duration_sec, optionsCount }
+let eventVoters = new Map();      // eventId -> Set(playerId) per bloccare doppi voti in RAM
+let pendingVotes = [];            // Coda di voti da scrivere su SQLite in blocco
+
+// Transazione singola per salvare centinaia/migliaia di voti insieme
+const flushVotesTransaction = db.transaction((batch) => {
+  for (const v of batch) {
+    stmtInsertPlayerMatch.run(v.matchId, v.playerId);
+    stmtInsertVote.run(v.eventId, v.matchId, v.playerId, v.choice, v.answeredAt);
+  }
+});
+
+function flushPendingVotes() {
+  if (pendingVotes.length === 0) return;
+  const batch = pendingVotes;
+  pendingVotes = [];
+  try {
+    flushVotesTransaction(batch);
+  } catch (err) {
+    console.error('Errore flush voti:', err);
+  }
+}
+
+// Scarica la coda su SQLite ogni 500ms (passi da 16.000 transazioni a 2 al secondo)
+setInterval(flushPendingVotes, 500);
+
 // 3. Invio risposta / voto dell'utente
 app.post('/vote', (req, res) => {
   const { eventId, playerId, choice } = req.body;
@@ -337,50 +393,49 @@ app.post('/vote', (req, res) => {
     return res.status(400).json({ error: 'Parametri non validi' });
   }
 
-  const event = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId);
+  // 1. Legge l'evento dalla RAM (0 query SQLite)
+  const event = activeEventsMeta.get(eventId);
   if (!event || event.status !== 'OPEN') {
     return res.status(409).json({ error: 'Evento chiuso o non attivo' });
   }
 
-  if (event.duration_sec && event.duration_sec > 0) {
-    const gracePeriodMs = 3000;
-    const deadline = event.opened_at + (event.duration_sec * 1000) + gracePeriodMs;
-
+  if (event.duration_sec > 0) {
+    const deadline = event.opened_at + (event.duration_sec * 1000) + 3000;
     if (Date.now() > deadline) {
       return res.status(400).json({ error: 'Tempo scaduto' });
     }
   }
 
-  const options = JSON.parse(event.options_json);
-  if (choice < 0 || choice >= options.length) {
+  if (choice < 0 || choice >= event.optionsCount) {
     return res.status(400).json({ error: 'Opzione non valida' });
   }
 
-  try {
-    db.prepare(`
-      INSERT OR IGNORE INTO players_matches (match_id, user_id, points)
-      VALUES (?, ?, 0)
-    `).run(event.match_id, playerId);
-
-    db.prepare(`
-      INSERT INTO votes (event_id, match_id, player_id, choice, answered_at) 
-      VALUES (?, ?, ?, ?, ?)
-    `).run(eventId, event.match_id, playerId, choice, Date.now());
-
-    if (!liveStats[eventId]) liveStats[eventId] = new Array(options.length).fill(0);
-    liveStats[eventId][choice]++;
-    dirtyMatches.add(event.match_id);
-
-    res.json({ ok: true });
-  } catch (err) {
-    if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-      return res.status(409).json({ error: 'Hai già votato per questo evento' });
-    }
-    if (err.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
-      return res.status(404).json({ error: 'Utente non registrato' });
-    }
-    res.status(500).json({ error: 'Errore server' });
+  // 2. Controllo voto doppio istantaneo in RAM
+  let voters = eventVoters.get(eventId);
+  if (!voters) {
+    voters = new Set();
+    eventVoters.set(eventId, voters);
   }
+  if (voters.has(playerId)) {
+    return res.status(409).json({ error: 'Hai già votato per questo evento' });
+  }
+  voters.add(playerId);
+
+  // 3. Aggiorna statistiche live e accoda per il salvataggio batch
+  if (!liveStats[eventId]) liveStats[eventId] = new Array(event.optionsCount).fill(0);
+  liveStats[eventId][choice]++;
+  dirtyMatches.add(event.match_id);
+
+  pendingVotes.push({
+    eventId,
+    matchId: event.match_id,
+    playerId,
+    choice,
+    answeredAt: Date.now()
+  });
+
+  // Risponde subito al telefono senza aspettare il disco
+  res.json({ ok: true });
 });
 
 // 4. Recupera punteggio aggiornato del singolo utente
@@ -580,20 +635,38 @@ app.post('/admin/events/:id/start', requireAdmin, (req, res) => {
 
   if (!event) return res.status(404).json({ error: 'Evento non trovato' });
 
-  // Annulla eventuale timer di chiusura risultati precedente
   if (resultsTimers.has(event.match_id)) {
     clearTimeout(resultsTimers.get(event.match_id));
     resultsTimers.delete(event.match_id);
+  }
+
+  // Rimuove dalla RAM eventuali eventi precedenti rimasti aperti per questa partita
+  for (const [evtId, meta] of activeEventsMeta.entries()) {
+    if (meta.match_id === event.match_id) {
+      activeEventsMeta.delete(evtId);
+      eventVoters.delete(evtId);
+    }
   }
 
   db.prepare("UPDATE events SET status = 'CLOSED' WHERE match_id = ? AND status IN ('OPEN', 'RESULTS')")
     .run(event.match_id);
 
   const options = JSON.parse(event.options_json);
+  const now = Date.now(); // <-- DEFINSCI QUI 'now'
   liveStats[event.id] = new Array(options.length).fill(0);
 
   db.prepare("UPDATE events SET status = 'OPEN', opened_at = ? WHERE id = ?")
-    .run(Date.now(), event.id);
+    .run(now, event.id);
+
+  activeEventsMeta.set(event.id, {
+    id: event.id,
+    match_id: event.match_id,
+    status: 'OPEN',
+    opened_at: now,
+    duration_sec: event.duration_sec || 0,
+    optionsCount: options.length
+  });
+  eventVoters.set(event.id, new Set());
 
   rebuildLiveJsonForMatch(event.match_id);
   res.json({ ok: true });
@@ -608,6 +681,11 @@ app.post('/admin/events/:id/close', requireAdmin, (req, res) => {
   `).get(req.params.id, req.user.team);
 
   if (!event) return res.status(404).json({ error: 'Evento non trovato' });
+
+  // 1. Blocca subito nuovi voti in RAM e svuota la coda su SQLite
+  activeEventsMeta.delete(event.id);
+  eventVoters.delete(event.id);
+  flushPendingVotes();
 
   db.prepare("UPDATE events SET status = 'CLOSED' WHERE id = ?").run(event.id);
   rebuildLiveJsonForMatch(event.match_id);
@@ -625,22 +703,17 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
 
   if (!event) return res.status(404).json({ error: 'Evento non trovato' });
 
+  // 1. Assicura che l'evento sia chiuso in RAM e che tutti i voti siano su disco
+  activeEventsMeta.delete(event.id);
+  eventVoters.delete(event.id);
+  flushPendingVotes();
+
   const calculateAndSave = db.transaction(() => {
     db.prepare("UPDATE events SET status = 'RESULTS', correct_option = ? WHERE id = ?")
       .run(correctOption ?? null, event.id);
 
-    const votes = db.prepare('SELECT * FROM votes WHERE event_id = ?').all(event.id);
+    const votes = db.prepare('SELECT id, player_id, choice, answered_at FROM votes WHERE event_id = ?').all(event.id);
     const updateVote = db.prepare('UPDATE votes SET points = ? WHERE id = ?');
-    const syncPlayerPoints = db.prepare(`
-      UPDATE players_matches 
-      SET points = (
-        SELECT COALESCE(SUM(points), 0) 
-        FROM votes 
-        WHERE player_id = ? AND match_id = ?
-      )
-      WHERE user_id = ? AND match_id = ?
-    `);
-
     const maxDurationMs = (event.duration_sec || 20) * 1000;
 
     for (const v of votes) {
@@ -656,16 +729,23 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
           pts = 1000;
         }
       }
-
       updateVote.run(pts, v.id);
-      syncPlayerPoints.run(v.player_id, event.match_id, v.player_id, event.match_id);
     }
+
+    // 2. Aggiorna i totali di tutti i giocatori in UNA SOLA query invece di 8.000
+    db.prepare(`
+      UPDATE players_matches
+      SET points = COALESCE((
+        SELECT SUM(points) FROM votes
+        WHERE player_id = players_matches.user_id AND match_id = ?
+      ), 0)
+      WHERE match_id = ?
+    `).run(event.match_id, event.match_id);
   });
 
   calculateAndSave();
   rebuildLiveJsonForMatch(event.match_id);
 
-  // Dopo 15 secondi archivia l'evento così activeEvent torna null sul JSON live
   if (resultsTimers.has(event.match_id)) {
     clearTimeout(resultsTimers.get(event.match_id));
   }
@@ -678,7 +758,6 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
   }, 15000);
 
   resultsTimers.set(event.match_id, timerId);
-
   res.json({ ok: true });
 });
 
