@@ -20,132 +20,204 @@ app.use(cors({
 app.use(express.json());
 
 // ==========================================
-// STATO LIVE IN MEMORIA RAM (per 4.000 utenti)
+// PREPARED STATEMENTS & STATO IN MEMORIA RAM
 // ==========================================
 
-let liveStats = {};                // { [eventId]: [countOpt0, countOpt1, ...] }
-let dirtyMatches = new Set();      // Contiene gli ID delle partite da aggiornare
-let cachedLiveJsons = new Map();   // matchId -> stringa JSON pronta
-let teamLiveMatchMap = new Map();  // teamSlug -> matchId attualmente LIVE
-let resultsTimers = new Map();     // matchId -> TimeoutID per nascondere i risultati dopo 15s
-let matchRankings = new Map();
+const stmtGetMatch = db.prepare('SELECT * FROM matches WHERE id = ?');
+const stmtCountPlayers = db.prepare('SELECT COUNT(*) as count FROM players_matches WHERE match_id = ?');
+const stmtGetActiveEvent = db.prepare(`
+  SELECT * FROM events 
+  WHERE match_id = ? AND status IN ('OPEN', 'CLOSED', 'RESULTS') 
+  ORDER BY opened_at DESC LIMIT 1
+`);
+const stmtGetEventVotesCount = db.prepare('SELECT choice, COUNT(*) as cnt FROM votes WHERE event_id = ? GROUP BY choice');
+const stmtGetEventLeaderboard = db.prepare(`
+  SELECT u.nickname, v.points 
+  FROM votes v JOIN users u ON v.player_id = u.id 
+  WHERE v.event_id = ? AND v.points > 0 
+  ORDER BY v.points DESC, v.answered_at ASC LIMIT 10
+`);
+const stmtGetAllPlayers = db.prepare(`
+  SELECT pm.user_id, u.nickname, pm.points
+  FROM players_matches pm
+  JOIN users u ON pm.user_id = u.id
+  WHERE pm.match_id = ?
+  ORDER BY pm.points DESC, pm.id ASC
+`);
+const stmtGetMatchLeaderboard = db.prepare(`
+  SELECT u.nickname, pm.points 
+  FROM players_matches pm
+  JOIN users u ON pm.user_id = u.id
+  WHERE pm.match_id = ? AND pm.points > 0 
+  ORDER BY pm.points DESC LIMIT 10
+`);
+const stmtInsertPlayerMatch = db.prepare(`
+  INSERT OR IGNORE INTO players_matches (match_id, user_id, points) VALUES (?, ?, 0)
+`);
+const stmtInsertVote = db.prepare(`
+  INSERT OR IGNORE INTO votes (event_id, match_id, player_id, choice, answered_at)
+  VALUES (?, ?, ?, ?, ?)
+`);
 
-function rebuildLiveJsonForMatch(matchId) {
-  const match = db.prepare('SELECT * FROM matches WHERE id = ?').get(matchId);
+let liveStats = {};                  // { [eventId]: [countOpt0, countOpt1, ...] }
+let dirtyMatches = new Set();        // Partite che hanno ricevuto voti (aggiornamento leggero)
+let dirtyRankings = new Set();       // Partite con nuovi iscritti o nuovi punteggi (aggiornamento classifica)
+let cachedLiveJsons = new Map();     // matchId -> stringa JSON pronta
+let cachedRankingsData = new Map();  // matchId -> { matchMeta, eventBase, eventLeaderboard, matchLeaderboard }
+let teamLiveMatchMap = new Map();    // teamSlug -> matchId attualmente LIVE
+let resultsTimers = new Map();       // matchId -> TimeoutID per nascondere i risultati dopo 15s
+let matchRankings = new Map();       // matchId -> Map(playerId -> rankObj)
+let finalMatchJsons = new Map();     // matchId -> stringa JSON finale
 
-  if (!match || match.status !== 'LIVE') {
-    cachedLiveJsons.delete(matchId);
-    matchRankings.delete(matchId);
-    if (match?.team && teamLiveMatchMap.get(slugify(match.team)) === matchId) {
-      teamLiveMatchMap.delete(slugify(match.team));
-    }
-    return;
+let activeEventsMeta = new Map();    // eventId -> { id, match_id, status, opened_at, duration_sec, optionsCount }
+let eventVoters = new Map();         // eventId -> Set(playerId) per bloccare doppi voti in RAM
+let pendingVotes = [];               // Coda di voti da scrivere su SQLite in blocco
+
+function slugify(text) {
+  return String(text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+// Transazione singola per salvare centinaia/migliaia di voti insieme
+const flushVotesTransaction = db.transaction((batch) => {
+  for (const v of batch) {
+    stmtInsertPlayerMatch.run(v.matchId, v.playerId);
+    stmtInsertVote.run(v.eventId, v.matchId, v.playerId, v.choice, v.answeredAt);
   }
+});
 
-  if (slugify(match.team)) {
-    teamLiveMatchMap.set(slugify(match.team), match.id);
+function flushPendingVotes() {
+  if (pendingVotes.length === 0) return;
+  const batch = pendingVotes;
+  pendingVotes = [];
+  try {
+    flushVotesTransaction(batch);
+  } catch (err) {
+    console.error('Errore flush voti:', err);
   }
+}
 
-  const playersCount = db.prepare('SELECT COUNT(*) as count FROM players_matches WHERE match_id = ?')
-    .get(match.id).count;
+function rebuildLiveJsonForMatch(matchId, forceFullRebuild = false) {
+  const needFullRebuild = forceFullRebuild || dirtyRankings.has(matchId) || !cachedRankingsData.has(matchId);
 
-  const activeEvent = db.prepare(`
-    SELECT * FROM events 
-    WHERE match_id = ? AND status IN ('OPEN', 'CLOSED', 'RESULTS') 
-    ORDER BY opened_at DESC LIMIT 1
-  `).get(match.id);
+  if (needFullRebuild) {
+    const match = stmtGetMatch.get(matchId);
 
-  let formattedEvent = null;
-  let eventLeaderboard = [];
-
-  if (activeEvent) {
-    const options = JSON.parse(activeEvent.options_json);
-    if (!liveStats[activeEvent.id]) {
-      // Ricostruisce eventuali voti già presenti in DB (utile in caso di riavvio server)
-      const counts = new Array(options.length).fill(0);
-      const rows = db.prepare('SELECT choice, COUNT(*) as cnt FROM votes WHERE event_id = ? GROUP BY choice')
-        .all(activeEvent.id);
-      for (const r of rows) {
-        if (r.choice >= 0 && r.choice < counts.length) counts[r.choice] = r.cnt;
+    if (!match || match.status !== 'LIVE') {
+      cachedLiveJsons.delete(matchId);
+      cachedRankingsData.delete(matchId);
+      matchRankings.delete(matchId);
+      dirtyMatches.delete(matchId);
+      dirtyRankings.delete(matchId);
+      if (match?.team && teamLiveMatchMap.get(slugify(match.team)) === matchId) {
+        teamLiveMatchMap.delete(slugify(match.team));
       }
-      liveStats[activeEvent.id] = counts;
+      return;
     }
 
-    formattedEvent = {
-      id: activeEvent.id,
-      type: activeEvent.type,
-      status: activeEvent.status,
-      question: activeEvent.question,
-      options,
-      openedAt: activeEvent.opened_at,
-      durationSec: activeEvent.duration_sec,
-      correctOption: activeEvent.status === 'RESULTS' ? activeEvent.correct_option : null,
-      stats: liveStats[activeEvent.id]
-    };
-
-    if (activeEvent.status === 'RESULTS') {
-      eventLeaderboard = db.prepare(`
-        SELECT u.nickname, v.points 
-        FROM votes v JOIN users u ON v.player_id = u.id 
-        WHERE v.event_id = ? AND v.points > 0 
-        ORDER BY v.points DESC, v.answered_at ASC LIMIT 10
-      `).all(activeEvent.id);
+    if (slugify(match.team)) {
+      teamLiveMatchMap.set(slugify(match.team), match.id);
     }
-  }
 
-  const allPlayers = db.prepare(`
-    SELECT pm.user_id, u.nickname, pm.points
-    FROM players_matches pm
-    JOIN users u ON pm.user_id = u.id
-    WHERE pm.match_id = ?
-    ORDER BY pm.points DESC, pm.id ASC
-  `).all(match.id);
+    const playersCount = stmtCountPlayers.get(match.id).count;
+    const activeEvent = stmtGetActiveEvent.get(match.id);
 
-  const rankMap = new Map();
-  let currentRank = 1;
+    let eventBase = null;
+    let eventLeaderboard = [];
 
-  for (let i = 0; i < allPlayers.length; i++) {
-    // Gestisce correttamente i pari merito (stessi punti = stessa posizione)
-    if (i > 0 && allPlayers[i].points < allPlayers[i - 1].points) {
-      currentRank = i + 1;
+    if (activeEvent) {
+      const options = JSON.parse(activeEvent.options_json);
+      if (!liveStats[activeEvent.id]) {
+        const counts = new Array(options.length).fill(0);
+        const rows = stmtGetEventVotesCount.all(activeEvent.id);
+        for (const r of rows) {
+          if (r.choice >= 0 && r.choice < counts.length) counts[r.choice] = r.cnt;
+        }
+        liveStats[activeEvent.id] = counts;
+      }
+
+      eventBase = {
+        id: activeEvent.id,
+        type: activeEvent.type,
+        status: activeEvent.status,
+        question: activeEvent.question,
+        options,
+        openedAt: activeEvent.opened_at,
+        durationSec: activeEvent.duration_sec,
+        correctOption: activeEvent.status === 'RESULTS' ? activeEvent.correct_option : null
+      };
+
+      if (activeEvent.status === 'RESULTS') {
+        eventLeaderboard = stmtGetEventLeaderboard.all(activeEvent.id);
+      }
     }
-    rankMap.set(allPlayers[i].user_id, {
-      id: allPlayers[i].user_id,
-      nickname: allPlayers[i].nickname,
-      total_points: allPlayers[i].points,
-      rank: currentRank,
-      total_players: allPlayers.length
+
+    // Ricalcola la classifica completa SOLO su join, risultati o cambio stato
+    const allPlayers = stmtGetAllPlayers.all(match.id);
+    const rankMap = new Map();
+    let currentRank = 1;
+
+    for (let i = 0; i < allPlayers.length; i++) {
+      if (i > 0 && allPlayers[i].points < allPlayers[i - 1].points) {
+        currentRank = i + 1;
+      }
+      rankMap.set(allPlayers[i].user_id, {
+        id: allPlayers[i].user_id,
+        nickname: allPlayers[i].nickname,
+        total_points: allPlayers[i].points,
+        rank: currentRank,
+        total_players: allPlayers.length
+      });
+    }
+
+    matchRankings.set(matchId, rankMap);
+    const matchLeaderboard = stmtGetMatchLeaderboard.all(match.id);
+
+    cachedRankingsData.set(matchId, {
+      matchMeta: {
+        id: match.id,
+        team: match.team,
+        title: match.title,
+        status: match.status,
+        playersCount
+      },
+      eventBase,
+      eventLeaderboard,
+      matchLeaderboard
     });
+
+    dirtyRankings.delete(matchId);
   }
 
-  matchRankings.set(matchId, rankMap);
+  // Percorso rapido (eseguito durante i voti): assembla il JSON in RAM senza toccare SQLite
+  const base = cachedRankingsData.get(matchId);
+  if (!base) return;
 
-  const matchLeaderboard = db.prepare(`
-    SELECT u.nickname, pm.points 
-    FROM players_matches pm
-    JOIN users u ON pm.user_id = u.id
-    WHERE pm.match_id = ? AND pm.points > 0 
-    ORDER BY pm.points DESC LIMIT 10
-  `).all(match.id);
+  const formattedEvent = base.eventBase
+    ? { ...base.eventBase, stats: liveStats[base.eventBase.id] || [] }
+    : null;
 
   cachedLiveJsons.set(matchId, JSON.stringify({
     updatedAt: Date.now(),
-    match: {
-      id: match.id,
-      team: match.team,
-      title: match.title,
-      status: match.status,
-      playersCount
-    },
+    match: base.matchMeta,
     activeEvent: formattedEvent,
-    eventLeaderboard,
-    matchLeaderboard
+    eventLeaderboard: base.eventLeaderboard,
+    matchLeaderboard: base.matchLeaderboard
   }));
 }
 
-// All'avvio del server: ricostruisce tutte le partite attualmente LIVE
+// ==========================================
+// RIPRISTINO ALL'AVVIO E TIMER PERIODICI
+// ==========================================
+
 db.prepare("SELECT id FROM matches WHERE status = 'LIVE'").all()
-  .forEach(m => rebuildLiveJsonForMatch(m.id));
+  .forEach(m => rebuildLiveJsonForMatch(m.id, true));
+
 db.prepare("SELECT * FROM events WHERE status = 'OPEN'").all().forEach(evt => {
   const options = JSON.parse(evt.options_json);
   activeEventsMeta.set(evt.id, {
@@ -160,18 +232,23 @@ db.prepare("SELECT * FROM events WHERE status = 'OPEN'").all().forEach(evt => {
   eventVoters.set(evt.id, new Set(existingVoters.map(r => r.player_id)));
 });
 
-// Salva eventuali voti rimasti in RAM se il processo viene terminato (es. pm2 restart)
+// Scarica la coda voti su SQLite ogni 500ms (2 transazioni/sec invece di migliaia)
+setInterval(flushPendingVotes, 500);
+
+// Ogni 1,5 secondi aggiorna le partite sporche (se solo voti -> 0 query al DB)
+setInterval(() => {
+  if (dirtyMatches.size === 0 && dirtyRankings.size === 0) return;
+
+  const toUpdate = new Set([...dirtyMatches, ...dirtyRankings]);
+  dirtyMatches.clear();
+
+  for (const matchId of toUpdate) {
+    rebuildLiveJsonForMatch(matchId, false);
+  }
+}, 1500);
+
 process.on('SIGINT', () => { flushPendingVotes(); process.exit(0); });
 process.on('SIGTERM', () => { flushPendingVotes(); process.exit(0); });
-
-// Ogni 1,5 secondi aggiorna SOLO le partite che hanno ricevuto voti/iscrizioni
-setInterval(() => {
-  if (dirtyMatches.size === 0) return;
-  for (const matchId of dirtyMatches) {
-    rebuildLiveJsonForMatch(matchId);
-  }
-  dirtyMatches.clear();
-}, 1500);
 
 // ==========================================
 // ENDPOINT PUBBLICI (Spettatori & Maxischermo)
@@ -206,18 +283,6 @@ app.get('/live/team/:teamFile', (req, res) => {
   res.send(json);
 });
 
-function slugify(text) {
-  return String(text || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-let finalMatchJsons = new Map(); // matchId -> stringa JSON finale
-
 function buildFinalMatchJson(matchId) {
   const rows = db.prepare(`
     SELECT user_id, points
@@ -233,7 +298,6 @@ function buildFinalMatchJson(matchId) {
     if (i > 0 && rows[i].points < rows[i - 1].points) {
       currentRank = i + 1;
     }
-    // Formato compatto: [punti, posizione]
     rankings[rows[i].user_id] = [rows[i].points, currentRank];
   }
 
@@ -259,7 +323,6 @@ function buildFinalMatchJson(matchId) {
 }
 
 app.get('/live/:matchId/final.json', (req, res) => {
-  // Se non è ancora in RAM (es. dopo un riavvio server), la genera al volo
   if (!finalMatchJsons.has(req.params.matchId)) {
     const m = db.prepare("SELECT status FROM matches WHERE id = ?").get(req.params.matchId);
     if (!m || m.status !== 'ENDED') {
@@ -275,7 +338,7 @@ app.get('/live/:matchId/final.json', (req, res) => {
 
 // 2. Registrazione / Join partita
 const joinTransaction = db.transaction((matchId, { userId, cleanNick, cleanEmail }) => {
-  const match = db.prepare('SELECT id FROM matches WHERE id = ?').get(matchId);
+  const match = stmtGetMatch.get(matchId);
   if (!match) return { error: 'Partita non trovata', status: 404 };
 
   let user = null;
@@ -296,10 +359,7 @@ const joinTransaction = db.transaction((matchId, { userId, cleanNick, cleanEmail
     }
   }
 
-  const linkResult = db.prepare(`
-    INSERT OR IGNORE INTO players_matches (match_id, user_id, points)
-    VALUES (?, ?, 0)
-  `).run(matchId, user.id);
+  const linkResult = stmtInsertPlayerMatch.run(matchId, user.id);
 
   const membership = db.prepare(`
     SELECT points FROM players_matches WHERE match_id = ? AND user_id = ?
@@ -341,59 +401,19 @@ app.post('/join', (req, res) => {
   }
 
   if (result.isNewRegistration) {
-    dirtyMatches.add(matchId);
+    dirtyRankings.add(matchId);
   }
 
   res.json({ ok: true, player: result.player });
 });
 
-// ==========================================
-// BUFFER VOTI E STATO EVENTI IN RAM
-// ==========================================
-
-// Prepared statements compilati UNA SOLA VOLTA all'avvio (molto più veloce)
-const stmtInsertPlayerMatch = db.prepare(`
-  INSERT OR IGNORE INTO players_matches (match_id, user_id, points) VALUES (?, ?, 0)
-`);
-const stmtInsertVote = db.prepare(`
-  INSERT OR IGNORE INTO votes (event_id, match_id, player_id, choice, answered_at)
-  VALUES (?, ?, ?, ?, ?)
-`);
-
-let activeEventsMeta = new Map(); // eventId -> { id, match_id, status, opened_at, duration_sec, optionsCount }
-let eventVoters = new Map();      // eventId -> Set(playerId) per bloccare doppi voti in RAM
-let pendingVotes = [];            // Coda di voti da scrivere su SQLite in blocco
-
-// Transazione singola per salvare centinaia/migliaia di voti insieme
-const flushVotesTransaction = db.transaction((batch) => {
-  for (const v of batch) {
-    stmtInsertPlayerMatch.run(v.matchId, v.playerId);
-    stmtInsertVote.run(v.eventId, v.matchId, v.playerId, v.choice, v.answeredAt);
-  }
-});
-
-function flushPendingVotes() {
-  if (pendingVotes.length === 0) return;
-  const batch = pendingVotes;
-  pendingVotes = [];
-  try {
-    flushVotesTransaction(batch);
-  } catch (err) {
-    console.error('Errore flush voti:', err);
-  }
-}
-
-// Scarica la coda su SQLite ogni 500ms (passi da 16.000 transazioni a 2 al secondo)
-setInterval(flushPendingVotes, 500);
-
-// 3. Invio risposta / voto dell'utente
+// 3. Invio risposta / voto dell'utente (100% in RAM, 0 query SQLite)
 app.post('/vote', (req, res) => {
   const { eventId, playerId, choice } = req.body;
   if (!eventId || !playerId || typeof choice !== 'number') {
     return res.status(400).json({ error: 'Parametri non validi' });
   }
 
-  // 1. Legge l'evento dalla RAM (0 query SQLite)
   const event = activeEventsMeta.get(eventId);
   if (!event || event.status !== 'OPEN') {
     return res.status(409).json({ error: 'Evento chiuso o non attivo' });
@@ -410,7 +430,6 @@ app.post('/vote', (req, res) => {
     return res.status(400).json({ error: 'Opzione non valida' });
   }
 
-  // 2. Controllo voto doppio istantaneo in RAM
   let voters = eventVoters.get(eventId);
   if (!voters) {
     voters = new Set();
@@ -421,7 +440,6 @@ app.post('/vote', (req, res) => {
   }
   voters.add(playerId);
 
-  // 3. Aggiorna statistiche live e accoda per il salvataggio batch
   if (!liveStats[eventId]) liveStats[eventId] = new Array(event.optionsCount).fill(0);
   liveStats[eventId][choice]++;
   dirtyMatches.add(event.match_id);
@@ -434,7 +452,6 @@ app.post('/vote', (req, res) => {
     answeredAt: Date.now()
   });
 
-  // Risponde subito al telefono senza aspettare il disco
   res.json({ ok: true });
 });
 
@@ -501,7 +518,6 @@ function requireAdmin(req, res, next) {
   next();
 }
 
-// Verifica login admin
 app.post('/admin/login', async (req, res) => {
   const adminUser = await loginUser(req.body.email, req.body.password);
   if (adminUser) {
@@ -537,14 +553,12 @@ function verifyToken(token) {
   }
 }
 
-// Lista tutte le partite della squadra dell'admin
 app.get('/admin/matches', requireAdmin, (req, res) => {
   const matches = db.prepare('SELECT * FROM matches WHERE team = ? ORDER BY created_at DESC')
     .all(req.user.team);
   res.json(matches);
 });
 
-// Crea nuova partita per la squadra dell'admin
 app.post('/admin/matches', requireAdmin, (req, res) => {
   const { title } = req.body;
   if (!title) return res.status(400).json({ error: 'Titolo richiesto' });
@@ -569,20 +583,26 @@ app.patch('/admin/matches/:id/status', requireAdmin, (req, res) => {
     db.prepare("UPDATE matches SET status = 'ENDED' WHERE status = 'LIVE' AND team = ?")
       .run(req.user.team);
     for (const m of prevLive) {
-      rebuildLiveJsonForMatch(m.id);
+      rebuildLiveJsonForMatch(m.id, true);
     }
   }
 
   if (status === 'ENDED') {
+    flushPendingVotes();
     buildFinalMatchJson(targetMatch.id);
+    db.prepare('SELECT id FROM events WHERE match_id = ?').all(targetMatch.id)
+      .forEach(e => {
+        delete liveStats[e.id];
+        activeEventsMeta.delete(e.id);
+        eventVoters.delete(e.id);
+      });
   }
 
   db.prepare('UPDATE matches SET status = ? WHERE id = ?').run(status, targetMatch.id);
-  rebuildLiveJsonForMatch(targetMatch.id);
+  rebuildLiveJsonForMatch(targetMatch.id, true);
   res.json({ ok: true });
 });
 
-// Dettagli completi di una partita per Admin (eventi, utenti, classifica)
 app.get('/admin/matches/:id', requireAdmin, (req, res) => {
   const match = db.prepare('SELECT * FROM matches WHERE id = ? AND team = ?')
     .get(req.params.id, req.user.team);
@@ -610,7 +630,6 @@ app.get('/admin/matches/:id/users', requireAdmin, (req, res) => {
   res.json({ players });
 });
 
-// Crea un evento dentro una partita
 app.post('/admin/matches/:id/events', requireAdmin, (req, res) => {
   const match = db.prepare('SELECT id FROM matches WHERE id = ? AND team = ?')
     .get(req.params.id, req.user.team);
@@ -640,7 +659,6 @@ app.post('/admin/events/:id/start', requireAdmin, (req, res) => {
     resultsTimers.delete(event.match_id);
   }
 
-  // Rimuove dalla RAM eventuali eventi precedenti rimasti aperti per questa partita
   for (const [evtId, meta] of activeEventsMeta.entries()) {
     if (meta.match_id === event.match_id) {
       activeEventsMeta.delete(evtId);
@@ -652,7 +670,7 @@ app.post('/admin/events/:id/start', requireAdmin, (req, res) => {
     .run(event.match_id);
 
   const options = JSON.parse(event.options_json);
-  const now = Date.now(); // <-- DEFINSCI QUI 'now'
+  const now = Date.now();
   liveStats[event.id] = new Array(options.length).fill(0);
 
   db.prepare("UPDATE events SET status = 'OPEN', opened_at = ? WHERE id = ?")
@@ -668,7 +686,7 @@ app.post('/admin/events/:id/start', requireAdmin, (req, res) => {
   });
   eventVoters.set(event.id, new Set());
 
-  rebuildLiveJsonForMatch(event.match_id);
+  rebuildLiveJsonForMatch(event.match_id, true);
   res.json({ ok: true });
 });
 
@@ -682,13 +700,12 @@ app.post('/admin/events/:id/close', requireAdmin, (req, res) => {
 
   if (!event) return res.status(404).json({ error: 'Evento non trovato' });
 
-  // 1. Blocca subito nuovi voti in RAM e svuota la coda su SQLite
   activeEventsMeta.delete(event.id);
   eventVoters.delete(event.id);
   flushPendingVotes();
 
   db.prepare("UPDATE events SET status = 'CLOSED' WHERE id = ?").run(event.id);
-  rebuildLiveJsonForMatch(event.match_id);
+  rebuildLiveJsonForMatch(event.match_id, true);
   res.json({ ok: true });
 });
 
@@ -703,7 +720,6 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
 
   if (!event) return res.status(404).json({ error: 'Evento non trovato' });
 
-  // 1. Assicura che l'evento sia chiuso in RAM e che tutti i voti siano su disco
   activeEventsMeta.delete(event.id);
   eventVoters.delete(event.id);
   flushPendingVotes();
@@ -712,7 +728,7 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
     db.prepare("UPDATE events SET status = 'RESULTS', correct_option = ? WHERE id = ?")
       .run(correctOption ?? null, event.id);
 
-    const votes = db.prepare('SELECT id, player_id, choice, answered_at FROM votes WHERE event_id = ?').all(event.id);
+    const votes = db.prepare('SELECT id, choice, answered_at FROM votes WHERE event_id = ?').all(event.id);
     const updateVote = db.prepare('UPDATE votes SET points = ? WHERE id = ?');
     const maxDurationMs = (event.duration_sec || 20) * 1000;
 
@@ -732,7 +748,6 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
       updateVote.run(pts, v.id);
     }
 
-    // 2. Aggiorna i totali di tutti i giocatori in UNA SOLA query invece di 8.000
     db.prepare(`
       UPDATE players_matches
       SET points = COALESCE((
@@ -744,7 +759,7 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
   });
 
   calculateAndSave();
-  rebuildLiveJsonForMatch(event.match_id);
+  rebuildLiveJsonForMatch(event.match_id, true);
 
   if (resultsTimers.has(event.match_id)) {
     clearTimeout(resultsTimers.get(event.match_id));
@@ -753,7 +768,7 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
   const timerId = setTimeout(() => {
     db.prepare("UPDATE events SET status = 'ARCHIVED' WHERE id = ? AND status = 'RESULTS'")
       .run(event.id);
-    rebuildLiveJsonForMatch(event.match_id);
+    rebuildLiveJsonForMatch(event.match_id, true);
     resultsTimers.delete(event.match_id);
   }, 15000);
 
