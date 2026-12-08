@@ -11,6 +11,12 @@ db.pragma('foreign_keys = ON');
 db.pragma('busy_timeout = 5000');
 
 db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_votes_event_id ON votes(event_id);
+  CREATE INDEX IF NOT EXISTS idx_votes_match_player ON votes(match_id, player_id);
+  CREATE INDEX IF NOT EXISTS idx_players_matches_match ON players_matches(match_id);
+`);
+
+db.exec(`
   CREATE TABLE IF NOT EXISTS matches (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,

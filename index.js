@@ -728,31 +728,35 @@ app.post('/admin/events/:id/results', requireAdmin, (req, res) => {
     db.prepare("UPDATE events SET status = 'RESULTS', correct_option = ? WHERE id = ?")
       .run(correctOption ?? null, event.id);
 
-    const votes = db.prepare('SELECT id, choice, answered_at FROM votes WHERE event_id = ?').all(event.id);
-    const updateVote = db.prepare('UPDATE votes SET points = ? WHERE id = ?');
     const maxDurationMs = (event.duration_sec || 20) * 1000;
+    const openedAt = event.opened_at || 0;
 
-    for (const v of votes) {
-      let pts = 0;
-      if (event.type === 'POLL') {
-        pts = 100;
-      } else if (v.choice === correctOption) {
-        if (event.type === 'QUIZ') {
-          const elapsed = Math.max(0, v.answered_at - (event.opened_at || v.answered_at));
-          const speedRatio = Math.max(0, 1 - elapsed / maxDurationMs);
-          pts = Math.round(500 + 500 * speedRatio);
-        } else {
-          pts = 1000;
-        }
-      }
-      updateVote.run(pts, v.id);
+    // 1. Calcola e salva i punti di tutti i 4.500 voti in UNA SOLA query
+    if (event.type === 'POLL') {
+      db.prepare('UPDATE votes SET points = 100 WHERE event_id = ?').run(event.id);
+    } else if (event.type === 'QUIZ') {
+      db.prepare(`
+        UPDATE votes
+        SET points = CASE
+          WHEN choice = ? THEN CAST(ROUND(500.0 + 500.0 * MAX(0.0, 1.0 - (MAX(0, answered_at - ?) * 1.0 / ?))) AS INTEGER)
+          ELSE 0
+        END
+        WHERE event_id = ?
+      `).run(correctOption, openedAt, maxDurationMs, event.id);
+    } else {
+      db.prepare(`
+        UPDATE votes
+        SET points = CASE WHEN choice = ? THEN 1000 ELSE 0 END
+        WHERE event_id = ?
+      `).run(correctOption, event.id);
     }
 
+    // 2. Aggiorna i totali dei giocatori sfruttando idx_votes_match_player
     db.prepare(`
       UPDATE players_matches
       SET points = COALESCE((
         SELECT SUM(points) FROM votes
-        WHERE player_id = players_matches.user_id AND match_id = ?
+        WHERE match_id = ? AND player_id = players_matches.user_id
       ), 0)
       WHERE match_id = ?
     `).run(event.match_id, event.match_id);
